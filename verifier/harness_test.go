@@ -202,7 +202,24 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	return m.Run()
+	code := m.Run()
+	// With -race the services report data races to their logs; any report fails the run.
+	if raceReported(logDir) {
+		fmt.Fprintln(os.Stderr, "FAIL: a service under test reported WARNING: DATA RACE")
+		code = 1
+	}
+	return code
+}
+
+// raceReported reports whether any service log in dir contains a race-detector report.
+func raceReported(dir string) bool {
+	logs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
+	for _, l := range logs {
+		if b, err := os.ReadFile(l); err == nil && strings.Contains(string(b), "WARNING: DATA RACE") {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- service pairs for STORE=file tests ----

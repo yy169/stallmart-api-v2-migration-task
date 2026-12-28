@@ -386,3 +386,7 @@ $ kill -- -<process group of run-local.sh>   # stop both services
 $ pgrep -fc '\.bin/(order|inventory)-svc'   # nothing left running
 0
 ```
+
+## 附：Windows 实跑（独立复核者，2026-12-28）
+
+在 Windows 11（10.0.26200）、`go1.26.2 windows/amd64`、Git Bash、git 2.55.0（`core.autocrlf=true`）、`CGO_ENABLED=0` 上，对 commit `c602767` 的干净克隆运行：`./verifier/run.sh solution` exit 0（26/26）；`./verifier/run.sh workspace` exit 1（P01–P06、F01–F08、X01 失败，R01–R11 通过）；`./scripts/selfcheck.sh` exit 0（m01–m14 均被具名测试抓到，alt1、alt2 通过；m10 在系统时区 +0800 的机器上被抓到）；`solution.patch` 应用后与 `solution/` 无差异。原始输出由复核者保存，未在此转录。之后的提交只改了：加 `.gitattributes`（LF）、`-race` 时扫描服务日志中的 `WARNING: DATA RACE` 并判失败。`-race` 仍未在任何机器上实跑。

@@ -39,7 +39,7 @@ workspace/
 | `scripts/run-local.sh` 手动调试 | bash、Go；示例命令另用 `curl` |
 
 - **实际运行验证过的平台只有 Linux arm64**（go1.23.4，见 [`VERIFICATION.md`](VERIFICATION.md)）。
-- **Windows / macOS 只做了交叉编译检查，没有真实运行**：`GOOS=windows GOARCH=amd64` 与 `GOOS=darwin GOARCH=arm64` 下 `verifier` 能 `go vet` 并 `go test -c` 编译，`solution/` 能 `go vet` 并 `go build`。为 Windows 做的处理：验收器构建和启动服务时二进制名加 `.exe`；`run-local.sh` 用 `go env GOEXE`；参考解的原子写在 Windows 上跳过目录 fsync，并在目标文件被其他进程占用时短暂重试 rename；变异补丁不删除文件（Windows 上 `git apply` 删除文件可能留下 0 字节文件）。已知 Windows 差异（未实测）：Go 在 Windows 上不读 `TZ` 环境变量而用系统时区，若该机系统时区就是 UTC，「v2 用本地时区」这类错误可能抓不到；`SIGKILL` 对应 `TerminateProcess`；`run.sh`/`selfcheck.sh` 需要 Git Bash 一类的 bash，且 `git` 不要开 `core.autocrlf` 改写补丁换行。
+- **Windows 已由独立复核者实跑通过（Windows 11 + go1.26.2，见 VERIFICATION.md 附录）；macOS 只做了交叉编译**。以下为当时的交叉编译说明：`GOOS=windows GOARCH=amd64` 与 `GOOS=darwin GOARCH=arm64` 下 `verifier` 能 `go vet` 并 `go test -c` 编译，`solution/` 能 `go vet` 并 `go build`。为 Windows 做的处理：验收器构建和启动服务时二进制名加 `.exe`；`run-local.sh` 用 `go env GOEXE`；参考解的原子写在 Windows 上跳过目录 fsync，并在目标文件被其他进程占用时短暂重试 rename；变异补丁不删除文件（Windows 上 `git apply` 删除文件可能留下 0 字节文件）。已知 Windows 差异（未实测）：Go 在 Windows 上不读 `TZ` 环境变量而用系统时区，若该机系统时区就是 UTC，「v2 用本地时区」这类错误可能抓不到；`SIGKILL` 对应 `TerminateProcess`；`run.sh`/`selfcheck.sh` 需要 Git Bash 一类的 bash，且 `git` 不要开 `core.autocrlf` 改写补丁换行。
 - `STORE=memory`（默认）每次启动从 JSON 种子重建；`STORE=file` 用临时 `DATA_DIR`，验收器每项测试新建目录，结果可稳定复现。
 - 有 cgo/gcc 时 `verifier/run.sh` 自动加 `-race`：workspace 单元测试、验收器进程，以及验收器构建的两个服务二进制（经环境变量 `VERIFIER_RACE=1` 传给 `TestMain`）都带 `-race`。验证机无 gcc，`-race` 路径未实际跑过。
 
