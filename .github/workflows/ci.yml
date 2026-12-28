@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.22", "1.23"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - name: reference solution passes
+        run: ./verifier/run.sh solution
+      - name: initial workspace fails
+        run: |
+          if ./verifier/run.sh workspace; then echo "initial workspace must fail"; exit 1; fi
+      - name: verifier self-check
+        run: JOBS=2 ./scripts/selfcheck.sh
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: reference solution passes
+        run: ./verifier/run.sh solution
