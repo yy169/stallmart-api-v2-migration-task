@@ -262,7 +262,11 @@ func TestR10_V1ConcurrentCreates(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			r := call(t, "POST", orderURL+"/api/v1/orders", map[string]any{"buyer": newCustomer(), "items": []ln{{"PEN-GEL-05", 2}}})
+			r, err := do("POST", orderURL+"/api/v1/orders", map[string]any{"buyer": newCustomer(), "items": []ln{{"PEN-GEL-05", 2}}})
+			if err != nil {
+				errs <- err.Error()
+				return
+			}
 			if r.Status != 201 {
 				errs <- r.Raw
 				return

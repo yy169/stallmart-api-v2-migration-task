@@ -1,6 +1,9 @@
 # 验收器自检用变异体
 
-每个 `*.diff` 都相对 `solution/`（`git apply -p1`），由 `scripts/selfcheck.sh` 逐个应用并运行验收器。补丁同时删除参考解自带的两个存储单元测试，保证只由黑盒验收器判定。
+每个 `*.diff` 都相对 `solution/`（`git apply -p1`），由 `scripts/selfcheck.sh` 逐个应用并运行验收器。补丁只修改文件、不删除任何文件（Windows 上 `git apply` 删除文件可能留下 0 字节文件，导致编译失败被误判为「被抓」）。
+
+- `m*`：必须能 `go build ./...` 且 `go vet ./...` 通过；是否被抓只看黑盒验收器（至少一个具名测试失败）。不运行参考解自带的单元测试（部分变异体会让 `filestore_test.go` 失败，那不计入）。
+- `alt*`：必须通过 `go vet`、自身单元测试和黑盒验收器。`alt1` 的状态文件布局不同，所以补丁里把 `internal/order/filestore_test.go` 的「损坏文件」用例改为写坏一个 `order-SM-000001.json`（修改而非删除）。
 
 | 补丁 | 改动 | 期望 |
 |---|---|---|

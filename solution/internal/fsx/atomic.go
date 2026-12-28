@@ -4,12 +4,15 @@ package fsx
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 )
 
 // WriteFileAtomic replaces path with data so that readers only ever see the old
 // or the new content: write to a *.tmp file in the same directory, fsync it,
-// then rename it over path.
+// then rename it over path. Syncing the directory afterwards is best effort and
+// skipped on Windows, where directories cannot be fsynced.
 func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
@@ -31,15 +34,28 @@ func WriteFileAtomic(path string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
+	if runtime.GOOS != "windows" {
+		if d, err := os.Open(dir); err == nil {
+			_ = d.Sync()
+			d.Close()
+		}
 	}
 	return nil
+}
+
+// rename is os.Rename. On Windows, replacing a file fails while another process
+// (a backup tool, a reader) has it open, so retry briefly there.
+func rename(from, to string) error {
+	err := os.Rename(from, to)
+	for i := 0; err != nil && runtime.GOOS == "windows" && i < 50; i++ {
+		time.Sleep(time.Duration(i+1) * time.Millisecond)
+		err = os.Rename(from, to)
+	}
+	return err
 }
 
 // PrepareDir creates dir if needed and removes leftover *.tmp files from an

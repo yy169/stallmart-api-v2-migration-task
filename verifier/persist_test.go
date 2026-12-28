@@ -157,36 +157,35 @@ func TestP03_AcknowledgedWritesSurviveSIGKILL(t *testing.T) {
 	}
 	out := make([]res, n)
 	var wg sync.WaitGroup
+	var errs errList
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			var id string
+			var r resp
+			var err error
 			if i%2 == 0 {
-				r := call(t, "POST", p.OrderURL+"/api/v1/orders", map[string]any{"buyer": c, "items": []ln{{"PEN-GEL-05", 3}}})
-				id = str(r.Body["order_no"])
+				r, err = do("POST", p.OrderURL+"/api/v1/orders", map[string]any{"buyer": c, "items": []ln{{"PEN-GEL-05", 3}}})
 			} else {
-				r := call(t, "POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"PEN-GEL-05", 3}}})
-				id = str(r.Body["id"])
+				r, err = do("POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"PEN-GEL-05", 3}}})
 			}
-			if id == "" {
-				t.Errorf("create %d failed", i)
+			id := str(r.Body["order_no"]) + str(r.Body["id"])
+			if err != nil || id == "" {
+				errs.add("create %d failed: %v %s", i, err, r.Raw)
 				return
 			}
 			out[i].id = id
 			if i%4 < 2 {
-				r := call(t, "POST", p.OrderURL+"/api/v2/orders/"+id+"/pay", nil)
-				out[i].paid = r.Status == 200
+				r, err := do("POST", p.OrderURL+"/api/v2/orders/"+id+"/pay", nil)
+				out[i].paid = err == nil && r.Status == 200
 				if !out[i].paid {
-					t.Errorf("pay %s: %s", id, r.Raw)
+					errs.add("pay %s: %v %s", id, err, r.Raw)
 				}
 			}
 		}(i)
 	}
 	wg.Wait()
-	if t.Failed() {
-		t.FailNow()
-	}
+	errs.report(t)
 	p.kill() // immediately: everything acknowledged must already be durable
 	p = startFilePair(t, invDir, ordDir)
 	paid := 0
@@ -212,17 +211,22 @@ func TestP04_StateFilesAreAlwaysCompleteJSON(t *testing.T) {
 	p := startFilePair(t, invDir, ordDir)
 	// grow the files first so a non-atomic rewrite has a wide window
 	var wg sync.WaitGroup
+	var errs errList
 	for w := 0; w < 8; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 25; i++ {
-				call(t, "POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": newCustomer(),
-					"lines": []ln{{"NTB-A5-DOT", 1}, {"PEN-GEL-05", 2}, {"STK-KRF-10", 3}, {"TEA-LJ-100", 1}}})
+				if _, err := do("POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": newCustomer(),
+					"lines": []ln{{"NTB-A5-DOT", 1}, {"PEN-GEL-05", 2}, {"STK-KRF-10", 3}, {"TEA-LJ-100", 1}}}); err != nil {
+					errs.add("%v", err)
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	errs.report(t)
 	var stop atomic.Bool
 	var reads, bad atomic.Int64
 	var badMsg atomic.Value
@@ -254,9 +258,13 @@ func TestP04_StateFilesAreAlwaysCompleteJSON(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for time.Now().Before(deadline) {
-				r := call(t, "POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": newCustomer(), "lines": []ln{{"PEN-GEL-05", 1}}})
-				if r.Status == 201 {
-					call(t, "POST", p.OrderURL+"/api/v2/orders/"+str(r.Body["id"])+"/pay", nil)
+				r, err := do("POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": newCustomer(), "lines": []ln{{"PEN-GEL-05", 1}}})
+				if err == nil && r.Status == 201 {
+					_, err = do("POST", p.OrderURL+"/api/v2/orders/"+str(r.Body["id"])+"/pay", nil)
+				}
+				if err != nil {
+					errs.add("%v", err)
+					return
 				}
 			}
 		}()
@@ -264,6 +272,7 @@ func TestP04_StateFilesAreAlwaysCompleteJSON(t *testing.T) {
 	wg.Wait()
 	stop.Store(true)
 	rg.Wait()
+	errs.report(t)
 	if bad.Load() > 0 {
 		t.Fatalf("%d of %d reads saw an incomplete state file (e.g. %v): writes must be atomic (temp file + rename)", bad.Load(), reads.Load(), badMsg.Load())
 	}

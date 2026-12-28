@@ -1,3 +1,5 @@
+diff --git a/cmd/inventory-svc/main.go b/cmd/inventory-svc/main.go
+index e8fe869..79f7d0f 100644
 --- a/cmd/inventory-svc/main.go
 +++ b/cmd/inventory-svc/main.go
 @@ -2,6 +2,9 @@
@@ -10,7 +12,7 @@
  package main
  
  import (
-@@ -26,11 +29,26 @@
+@@ -26,11 +29,26 @@ func main() {
  	if err != nil {
  		log.Fatalf("load seed: %v", err)
  	}
@@ -39,6 +41,8 @@
 +	log.Printf("inventory-svc listening on %s (%d items)", addr, len(store.Items()))
  	log.Fatal(srv.ListenAndServe())
  }
+diff --git a/cmd/order-svc/main.go b/cmd/order-svc/main.go
+index 8cd772b..eceb677 100644
 --- a/cmd/order-svc/main.go
 +++ b/cmd/order-svc/main.go
 @@ -1,8 +1,10 @@
@@ -53,7 +57,7 @@
  package main
  
  import (
-@@ -28,7 +30,24 @@
+@@ -28,7 +30,24 @@ func main() {
  	if err != nil {
  		log.Fatalf("load catalog: %v", err)
  	}
@@ -79,21 +83,27 @@
  	srv := &http.Server{
  		Addr:              addr,
  		Handler:           order.Handler(svc),
---- a/internal/fsx/atomic.go
+diff --git a/internal/fsx/atomic.go b/internal/fsx/atomic.go
+new file mode 100644
+index 0000000..0aa625b
+--- /dev/null
 +++ b/internal/fsx/atomic.go
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,77 @@
 +// Package fsx holds the file helpers used by the file-backed stores.
 +package fsx
 +
 +import (
 +	"os"
 +	"path/filepath"
++	"runtime"
 +	"strings"
++	"time"
 +)
 +
 +// WriteFileAtomic replaces path with data so that readers only ever see the old
 +// or the new content: write to a *.tmp file in the same directory, fsync it,
-+// then rename it over path.
++// then rename it over path. Syncing the directory afterwards is best effort and
++// skipped on Windows, where directories cannot be fsynced.
 +func WriteFileAtomic(path string, data []byte) error {
 +	dir := filepath.Dir(path)
 +	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
@@ -115,15 +125,28 @@
 +		os.Remove(tmp)
 +		return err
 +	}
-+	if err := os.Rename(tmp, path); err != nil {
++	if err := rename(tmp, path); err != nil {
 +		os.Remove(tmp)
 +		return err
 +	}
-+	if d, err := os.Open(dir); err == nil {
-+		_ = d.Sync()
-+		d.Close()
++	if runtime.GOOS != "windows" {
++		if d, err := os.Open(dir); err == nil {
++			_ = d.Sync()
++			d.Close()
++		}
 +	}
 +	return nil
++}
++
++// rename is os.Rename. On Windows, replacing a file fails while another process
++// (a backup tool, a reader) has it open, so retry briefly there.
++func rename(from, to string) error {
++	err := os.Rename(from, to)
++	for i := 0; err != nil && runtime.GOOS == "windows" && i < 50; i++ {
++		time.Sleep(time.Duration(i+1) * time.Millisecond)
++		err = os.Rename(from, to)
++	}
++	return err
 +}
 +
 +// PrepareDir creates dir if needed and removes leftover *.tmp files from an
@@ -143,7 +166,10 @@
 +	}
 +	return nil
 +}
---- a/internal/inventory/filestore.go
+diff --git a/internal/inventory/filestore.go b/internal/inventory/filestore.go
+new file mode 100644
+index 0000000..afc7e20
+--- /dev/null
 +++ b/internal/inventory/filestore.go
 @@ -0,0 +1,77 @@
 +package inventory
@@ -223,7 +249,10 @@
 +	}
 +	return s, nil
 +}
---- a/internal/inventory/filestore_test.go
+diff --git a/internal/inventory/filestore_test.go b/internal/inventory/filestore_test.go
+new file mode 100644
+index 0000000..b56cf19
+--- /dev/null
 +++ b/internal/inventory/filestore_test.go
 @@ -0,0 +1,37 @@
 +package inventory
@@ -263,9 +292,11 @@
 +		t.Fatalf("reservation id reused: %s", r3.ID)
 +	}
 +}
+diff --git a/internal/inventory/store.go b/internal/inventory/store.go
+index e918011..0ed896d 100644
 --- a/internal/inventory/store.go
 +++ b/internal/inventory/store.go
-@@ -61,6 +61,9 @@
+@@ -61,6 +61,9 @@ type Store struct {
  	byOrder map[string]string
  	seq     int
  	now     func() time.Time
@@ -275,7 +306,7 @@
  }
  
  // NewStore builds a store from seed items.
-@@ -192,6 +195,15 @@
+@@ -192,6 +195,15 @@ func (s *Store) Reserve(orderID string, lines []Line) (Reservation, bool, error)
  	}
  	s.res[r.ID] = r
  	s.byOrder[orderID] = r.ID
@@ -291,7 +322,7 @@
  	return copyRes(r), true, nil
  }
  
-@@ -213,10 +225,27 @@
+@@ -213,10 +225,27 @@ func (s *Store) Commit(id string) (Reservation, error) {
  			it.Reserved -= l.Qty
  			it.OnHand -= l.Qty
  		}
@@ -319,7 +350,10 @@
 +	}
 +	return s.save()
 +}
---- a/internal/order/filestore.go
+diff --git a/internal/order/filestore.go b/internal/order/filestore.go
+new file mode 100644
+index 0000000..6d4ce82
+--- /dev/null
 +++ b/internal/order/filestore.go
 @@ -0,0 +1,123 @@
 +package order
@@ -445,7 +479,10 @@
 +	}
 +	return fsx.WriteFileAtomic(s.path, b)
 +}
---- a/internal/order/filestore_test.go
+diff --git a/internal/order/filestore_test.go b/internal/order/filestore_test.go
+new file mode 100644
+index 0000000..fcb98c2
+--- /dev/null
 +++ b/internal/order/filestore_test.go
 @@ -0,0 +1,50 @@
 +package order
@@ -498,7 +535,10 @@
 +		t.Fatal("want an error for a corrupt state file")
 +	}
 +}
---- a/internal/order/http.go
+diff --git a/internal/order/http.go b/internal/order/http.go
+new file mode 100644
+index 0000000..8112153
+--- /dev/null
 +++ b/internal/order/http.go
 @@ -0,0 +1,41 @@
 +package order
@@ -542,9 +582,11 @@
 +		next.ServeHTTP(w, r)
 +	})
 +}
+diff --git a/internal/order/http_v1.go b/internal/order/http_v1.go
+index 2b96411..f13defd 100644
 --- a/internal/order/http_v1.go
 +++ b/internal/order/http_v1.go
-@@ -51,12 +51,8 @@
+@@ -51,12 +51,8 @@ func toV1(o Order) v1Order {
  	}
  }
  
@@ -559,7 +601,7 @@
  	mux.HandleFunc("POST /api/v1/orders", func(w http.ResponseWriter, r *http.Request) {
  		var req struct {
  			Buyer string `json:"buyer"`
-@@ -124,7 +120,6 @@
+@@ -124,7 +120,6 @@ func Handler(s *Service) http.Handler {
  		}
  		httpx.WriteJSON(w, http.StatusOK, toV1(o))
  	})
@@ -567,7 +609,10 @@
  }
  
  // writeV1Err writes the legacy error body {"error_code": "...", "error": "..."}.
---- a/internal/order/http_v2.go
+diff --git a/internal/order/http_v2.go b/internal/order/http_v2.go
+new file mode 100644
+index 0000000..ee6541b
+--- /dev/null
 +++ b/internal/order/http_v2.go
 @@ -0,0 +1,203 @@
 +package order
@@ -773,9 +818,11 @@
 +		httpx.WriteError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 +	}
 +}
+diff --git a/internal/order/service.go b/internal/order/service.go
+index d42d9a0..c6fd5af 100644
 --- a/internal/order/service.go
 +++ b/internal/order/service.go
-@@ -26,7 +26,7 @@
+@@ -26,7 +26,7 @@ type Inventory interface {
  
  // Service holds the order use cases.
  type Service struct {
@@ -784,7 +831,7 @@
  	inv     Inventory
  	catalog map[string]int64
  	now     func() time.Time
-@@ -36,7 +36,7 @@
+@@ -36,7 +36,7 @@ type Service struct {
  }
  
  // NewService wires a service.
@@ -793,7 +840,7 @@
  	return &Service{store: store, inv: inv, catalog: catalog, now: time.Now, locks: map[string]*sync.Mutex{}}
  }
  
-@@ -65,9 +65,19 @@
+@@ -65,9 +65,19 @@ func (s *Service) Get(id string) (Order, error) {
  // List returns orders sorted by id, optionally for one customer.
  func (s *Service) List(customerID string) []Order { return s.store.List(customerID) }
  
@@ -815,7 +862,7 @@
  	customerID = strings.TrimSpace(customerID)
  	if customerID == "" {
  		return Order{}, fmt.Errorf("%w: customer is required", ErrValidation)
-@@ -75,12 +85,20 @@
+@@ -75,12 +85,20 @@ func (s *Service) Create(ctx context.Context, customerID string, lines []Line) (
  	if len(lines) == 0 {
  		return Order{}, fmt.Errorf("%w: at least one line is required", ErrValidation)
  	}
@@ -837,7 +884,7 @@
  			return Order{}, fmt.Errorf("%w: each line needs a sku and a quantity > 0", ErrValidation)
  		}
  		p, ok := s.catalog[l.SKU]
-@@ -107,7 +125,9 @@
+@@ -107,7 +125,9 @@ func (s *Service) Create(ctx context.Context, customerID string, lines []Line) (
  		UpdatedAt:  now,
  		Events:     []Event{{Type: "created", At: now}},
  	}
@@ -848,7 +895,7 @@
  	return o, nil
  }
  
-@@ -128,7 +148,9 @@
+@@ -128,7 +148,9 @@ func (s *Service) Pay(ctx context.Context, id string) (Order, error) {
  	o.State = StatePaid
  	o.UpdatedAt = now
  	o.Events = append(o.Events, Event{Type: "paid", At: now})
@@ -859,7 +906,7 @@
  	return o, nil
  }
  
-@@ -146,7 +168,9 @@
+@@ -146,7 +168,9 @@ func (s *Service) Ship(id string) (Order, error) {
  	o.State = StateShipped
  	o.UpdatedAt = now
  	o.Events = append(o.Events, Event{Type: "shipped", At: now})
@@ -870,9 +917,11 @@
  	return o, nil
  }
  
+diff --git a/internal/order/store.go b/internal/order/store.go
+index 4fe55ed..64e44c3 100644
 --- a/internal/order/store.go
 +++ b/internal/order/store.go
-@@ -3,36 +3,52 @@
+@@ -3,36 +3,52 @@ package order
  import (
  	"fmt"
  	"sort"
@@ -941,7 +990,7 @@
  	s.mu.Lock()
  	defer s.mu.Unlock()
  	o, ok := s.orders[id]
-@@ -42,10 +58,13 @@
+@@ -42,10 +58,13 @@ func (s *Store) Get(id string) (Order, bool) {
  	return o.clone(), true
  }
  
@@ -957,7 +1006,7 @@
  	out := []Order{}
  	for _, o := range s.orders {
  		if customerID == "" || o.CustomerID == customerID {
-@@ -55,3 +74,20 @@
+@@ -55,3 +74,20 @@ func (s *Store) List(customerID string) []Order {
  	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
  	return out
  }

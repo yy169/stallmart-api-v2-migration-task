@@ -347,28 +347,34 @@ func TestF05_V1AndV2ShareOrders(t *testing.T) {
 	// concurrent creates through both versions share one id sequence
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	var errs errList
 	seen := map[string]bool{}
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			var id string
+			var r resp
+			var err error
 			if i%2 == 0 {
-				r := call(t, "POST", orderURL+"/api/v1/orders", map[string]any{"buyer": c, "items": []ln{{"PEN-GEL-05", 1}}})
-				id = str(r.Body["order_no"])
+				r, err = do("POST", orderURL+"/api/v1/orders", map[string]any{"buyer": c, "items": []ln{{"PEN-GEL-05", 1}}})
 			} else {
-				r := call(t, "POST", orderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"PEN-GEL-05", 1}}})
-				id = str(r.Body["id"])
+				r, err = do("POST", orderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"PEN-GEL-05", 1}}})
 			}
+			if err != nil {
+				errs.add("%v", err)
+				return
+			}
+			id := str(r.Body["order_no"]) + str(r.Body["id"])
 			mu.Lock()
 			defer mu.Unlock()
 			if id == "" || seen[id] {
-				t.Errorf("missing or duplicate id %q", id)
+				errs.add("missing or duplicate id %q: %s", id, r.Raw)
 			}
 			seen[id] = true
 		}(i)
 	}
 	wg.Wait()
+	errs.report(t)
 	if l := call(t, "GET", orderURL+"/api/v1/orders?buyer="+url.QueryEscape(c), nil); len(arr(l.Body["orders"])) != 22 {
 		t.Fatalf("want 22 orders for %s via v1, got %d", c, len(arr(l.Body["orders"])))
 	}

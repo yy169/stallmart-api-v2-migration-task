@@ -30,11 +30,30 @@ workspace/
 
 参考解新增 `internal/fsx`（原子写）、`internal/order/{store.go 中的 Repository 接口, filestore.go, http.go, http_v2.go}`、`internal/inventory/filestore.go` 及对应单元测试。
 
-## 环境
+## 环境与平台
 
-- 只需要 Go ≥ 1.22（已用 go1.23.4 linux/arm64 验证）和 bash；`selfcheck.sh` 另需 `git`（用 `git apply` 打补丁）。无数据库、无 Docker、无第三方依赖，离线可跑。
+| 用途 | 需要 |
+|---|---|
+| `verifier/run.sh` | bash、Go ≥ 1.22（`go.mod` 为 `go 1.22`），只用标准库，无数据库 / Docker / 第三方依赖，离线可跑 |
+| `scripts/selfcheck.sh` | 以上 + `git`（`git apply` 打补丁）、`grep`、`awk`、`paste`、`mktemp` |
+| `scripts/run-local.sh` 手动调试 | bash、Go；示例命令另用 `curl` |
+
+- **实际运行验证过的平台只有 Linux arm64**（go1.23.4，见 [`VERIFICATION.md`](VERIFICATION.md)）。
+- **Windows / macOS 只做了交叉编译检查，没有真实运行**：`GOOS=windows GOARCH=amd64` 与 `GOOS=darwin GOARCH=arm64` 下 `verifier` 能 `go vet` 并 `go test -c` 编译，`solution/` 能 `go vet` 并 `go build`。为 Windows 做的处理：验收器构建和启动服务时二进制名加 `.exe`；`run-local.sh` 用 `go env GOEXE`；参考解的原子写在 Windows 上跳过目录 fsync，并在目标文件被其他进程占用时短暂重试 rename；变异补丁不删除文件（Windows 上 `git apply` 删除文件可能留下 0 字节文件）。已知 Windows 差异（未实测）：Go 在 Windows 上不读 `TZ` 环境变量而用系统时区，若该机系统时区就是 UTC，「v2 用本地时区」这类错误可能抓不到；`SIGKILL` 对应 `TerminateProcess`；`run.sh`/`selfcheck.sh` 需要 Git Bash 一类的 bash，且 `git` 不要开 `core.autocrlf` 改写补丁换行。
 - `STORE=memory`（默认）每次启动从 JSON 种子重建；`STORE=file` 用临时 `DATA_DIR`，验收器每项测试新建目录，结果可稳定复现。
-- 有 cgo/gcc 时 `verifier/run.sh` 自动加 `-race`。
+- 有 cgo/gcc 时 `verifier/run.sh` 自动加 `-race`：workspace 单元测试、验收器进程，以及验收器构建的两个服务二进制（经环境变量 `VERIFIER_RACE=1` 传给 `TestMain`）都带 `-race`。验证机无 gcc，`-race` 路径未实际跑过。
+
+## 参考解补丁 `solution.patch`
+
+相对 `workspace/` 的完整补丁（只新增/修改文件，不删除文件）。在 workspace 的一份拷贝里应用，拷贝要放在本仓库之外：
+
+```bash
+cp -r workspace ../ws-copy && cp solution.patch ../
+cd ../ws-copy && git apply -p1 ../solution.patch
+diff -r . <本仓库>/solution && echo identical   # 与 solution/ 逐字节一致
+```
+
+注意：在 git 仓库的子目录里运行 `git apply` 时，补丁路径按仓库根目录解释，不在当前子目录下的文件会被**静默跳过**（`-v` 可见 `Skipped patch`）。若拷贝放在本仓库里（例如 `./ws-copy`），请在仓库根目录用 `git apply -p1 --directory=ws-copy solution.patch`。两种方式都已验证：`git apply --check` 通过，应用后 `diff -r` 与 `solution/` 无差异。
 
 ## 快速开始
 
@@ -45,7 +64,7 @@ workspace/
 # 验收初始 workspace（应失败：15 项新测试不过，11 项回归测试通过）
 ./verifier/run.sh workspace
 
-# 检查验收器本身（约 3 分钟）
+# 检查验收器本身（约 3–4 分钟）
 ./scripts/selfcheck.sh
 
 # 手动玩（文件存储）
@@ -82,5 +101,5 @@ curl -s 'localhost:8080/api/v2/orders?limit=1'
 | P06 | `STORE=bogus`、`STORE=file` 缺 `DATA_DIR`、状态文件损坏 → 非 0 退出；未损坏的副本正常启动 |
 | X01 | 性能：`STORE=file` 10 路并发 300 单 ≤ 30 s，读 p95 ≤ 500 ms |
 
-- **区分度**：`scripts/selfcheck.sh` 证明 14 个典型错误实现各自至少挂一项（且必须能编译、是真实的测试失败）：v2 金额用浮点元、v1 字段改名、缺 Deprecation 头、v2 用独立存储、文件存储不加载、重启后编号从头、非原子写、分页末页仍给游标、v2 沿用 v1 的校验顺序、v2 用本地时区、库存服务不加载、Link 一律指向列表、损坏文件当空库启动、异步延迟落盘；而两种不同写法的正确实现（每单一个文件 + 由文件推导编号；十六进制偏移游标 + map 构造 v1 响应 + 另一种时间格式化）照样通过。
+- **区分度**：`scripts/selfcheck.sh` 证明 14 个典型错误实现各自至少挂一项：v2 金额用浮点元、v1 字段改名、缺 Deprecation 头、v2 用独立存储、文件存储不加载、重启后编号从头、非原子写、分页末页仍给游标、v2 沿用 v1 的校验顺序、v2 用本地时区、库存服务不加载、Link 一律指向列表、损坏文件当空库启动、异步延迟落盘。一个变异体只有在「补丁能应用且不删除文件、`go build ./...` 与 `go vet ./...` 通过、验收器正常构建并启动服务、且至少一个具名黑盒测试（`TestR01_…`/`TestF01_…`/`TestP01_…`/`TestX01_…`）失败」时才算被抓，否则 selfcheck 判失败。两种不同写法的正确实现（每单一个文件 + 由文件推导编号；十六进制偏移游标 + map 构造 v1 响应 + 另一种时间格式化）照样通过，且通过它们自己的 `go vet` 与单元测试。
 - **不比对**：错误文案、JSON 键顺序与空白、游标的具体格式、状态文件的布局与格式。

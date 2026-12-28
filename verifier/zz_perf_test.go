@@ -18,14 +18,15 @@ func TestX01_FileStoreThroughputAndListLatency(t *testing.T) {
 	const workers, per = 10, 30 // 300 orders
 	start := time.Now()
 	var wg sync.WaitGroup
+	var errs errList
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < per; i++ {
-				r := call(t, "POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"STK-KRF-10", 1}}})
-				if r.Status != 201 {
-					t.Errorf("create: %s", r.Raw)
+				r, err := do("POST", p.OrderURL+"/api/v2/orders", map[string]any{"customer_id": c, "lines": []ln{{"STK-KRF-10", 1}}})
+				if err != nil || r.Status != 201 {
+					errs.add("create: %v %s", err, r.Raw)
 					return
 				}
 			}
@@ -33,9 +34,7 @@ func TestX01_FileStoreThroughputAndListLatency(t *testing.T) {
 	}
 	wg.Wait()
 	took := time.Since(start)
-	if t.Failed() {
-		t.FailNow()
-	}
+	errs.report(t)
 	if took > 30*time.Second {
 		t.Fatalf("300 creates with STORE=file took %v, budget 30s", took)
 	}

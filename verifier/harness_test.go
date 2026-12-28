@@ -20,8 +20,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,8 +42,17 @@ var (
 )
 
 // serviceTZ is set on every service process so that code using local time
-// instead of UTC shows up in the timestamps.
+// instead of UTC shows up in the timestamps. (Go honours TZ on Linux and macOS;
+// on Windows it uses the system time zone instead.)
 const serviceTZ = "TZ=Asia/Shanghai"
+
+// exe is the file name of a built service binary on this OS.
+func exe(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
 
 func freePort() string {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -59,20 +70,25 @@ type proc struct {
 }
 
 func startProc(name string, env ...string) (*proc, error) {
-	cmd := exec.Command(filepath.Join(binDir, name))
+	cmd := exec.Command(filepath.Join(binDir, exe(name)))
 	cmd.Dir = wsDir
 	cmd.Env = append(append(os.Environ(), serviceTZ), env...)
-	f, _ := os.Create(filepath.Join(logDir, fmt.Sprintf("%s-%03d.log", name, logSeq.Add(1))))
+	f, err := os.Create(filepath.Join(logDir, fmt.Sprintf("%s-%03d.log", name, logSeq.Add(1))))
+	if err != nil {
+		return nil, err
+	}
 	cmd.Stdout, cmd.Stderr = f, f
 	if err := cmd.Start(); err != nil {
+		f.Close()
 		return nil, err
 	}
 	p := &proc{cmd: cmd, done: make(chan error, 1)}
-	go func() { p.done <- cmd.Wait(); f.Close() }()
+	go func() { err := cmd.Wait(); f.Close(); p.done <- err }()
 	return p, nil
 }
 
-// kill sends SIGKILL (no graceful shutdown) and waits for the process to go.
+// kill sends SIGKILL (TerminateProcess on Windows; no graceful shutdown) and
+// waits for the process to go.
 func (p *proc) kill() {
 	_ = p.cmd.Process.Kill()
 	<-p.done
@@ -118,8 +134,15 @@ func run(m *testing.M) int {
 		return 2
 	}
 	defer os.RemoveAll(binDir)
+	// run.sh sets VERIFIER_RACE=1 when it runs the verifier with -race; the
+	// services are then built with -race too.
+	build := []string{"build"}
+	if os.Getenv("VERIFIER_RACE") == "1" {
+		build = append(build, "-race")
+	}
+	fmt.Fprintf(os.Stderr, "verifier: go %s (service binaries)\n", strings.Join(build, " "))
 	for _, name := range []string{"inventory-svc", "order-svc"} {
-		cmd := exec.Command("go", "build", "-o", filepath.Join(binDir, name), "./cmd/"+name)
+		cmd := exec.Command("go", append(build, "-o", filepath.Join(binDir, exe(name)), "./cmd/"+name)...)
 		cmd.Dir = wsDir
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -281,6 +304,16 @@ func (r resp) v1Code() string { return str(r.Body["error_code"]) }
 
 func call(t *testing.T, method, u string, body any) resp {
 	t.Helper()
+	r, err := do(method, u, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// do is call without the testing.T: it returns transport errors instead of
+// failing the test, so it is safe to use from goroutines other than the test's.
+func do(method, u string, body any) (resp, error) {
 	var rdr io.Reader
 	switch b := body.(type) {
 	case nil:
@@ -296,7 +329,7 @@ func call(t *testing.T, method, u string, body any) resp {
 	}
 	hr, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("%s %s: %v", method, u, err)
+		return resp{}, fmt.Errorf("%s %s: %v", method, u, err)
 	}
 	defer hr.Body.Close()
 	raw, _ := io.ReadAll(hr.Body)
@@ -304,7 +337,30 @@ func call(t *testing.T, method, u string, body any) resp {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	_ = dec.Decode(&out.Body)
-	return out
+	return out, nil
+}
+
+// errList collects failures from worker goroutines; the test goroutine reports
+// them with report, which may call t.Fatalf.
+type errList struct {
+	mu   sync.Mutex
+	errs []string
+}
+
+func (e *errList) add(format string, args ...any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.errs = append(e.errs, fmt.Sprintf(format, args...))
+}
+
+// report fails the test (from the test goroutine) if any worker failed.
+func (e *errList) report(t *testing.T) {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.errs) > 0 {
+		t.Fatalf("%d worker failure(s); first: %s", len(e.errs), e.errs[0])
+	}
 }
 
 // expect checks the status and, if code != "", the v2 error envelope.
