@@ -1,0 +1,10 @@
+[
+  {"sku": "TEA-LJ-100", "name": "Longjing green tea, 100 g tin", "on_hand": 5000},
+  {"sku": "CUP-CEL-2P", "name": "Celadon tea cups, pair", "on_hand": 3000},
+  {"sku": "KTL-IRN-1L", "name": "Cast-iron kettle 1 L", "on_hand": 2000},
+  {"sku": "WSK-BMB-S", "name": "Bamboo matcha whisk, small", "on_hand": 5000},
+  {"sku": "NTB-A5-DOT", "name": "Dotted A5 notebook", "on_hand": 90000},
+  {"sku": "PEN-GEL-05", "name": "Gel pen 0.5 mm", "on_hand": 90000},
+  {"sku": "STK-KRF-10", "name": "Kraft sticker sheet, 10 pcs", "on_hand": 90000},
+  {"sku": "LNT-PAP-01", "name": "Paper lantern lamp", "on_hand": 3}
+]

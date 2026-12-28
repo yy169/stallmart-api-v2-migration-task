@@ -1,0 +1,272 @@
+--- a/internal/inventory/filestore_test.go
++++ /dev/null
+@@ -1,37 +0,0 @@
+-package inventory
+-
+-import "testing"
+-
+-func TestFileStoreRestart(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir, seed())
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r1, _, err := s.Reserve("o1", []Line{{"A", 2}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r2, _, _ := s.Reserve("o2", []Line{{"B", 1}})
+-	if _, err := s.Commit(r2.ID); err != nil {
+-		t.Fatal(err)
+-	}
+-	// reopen: the seed is ignored once state exists
+-	s2, err := OpenFileStore(dir, []Item{{SKU: "A", OnHand: 999}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	a, _ := s2.Item("A")
+-	b, _ := s2.Item("B")
+-	if a.OnHand != 5 || a.Reserved != 2 || b.OnHand != 1 || b.Reserved != 0 {
+-		t.Fatalf("state after reopen: %+v %+v", a, b)
+-	}
+-	again, created, _ := s2.Reserve("o1", []Line{{"A", 1}})
+-	if created || again.ID != r1.ID {
+-		t.Fatalf("reserve must stay idempotent across restarts: %+v", again)
+-	}
+-	r3, _, _ := s2.Reserve("o3", []Line{{"A", 1}})
+-	if r3.ID == r1.ID || r3.ID == r2.ID {
+-		t.Fatalf("reservation id reused: %s", r3.ID)
+-	}
+-}
+--- a/internal/order/filestore.go
++++ b/internal/order/filestore.go
+@@ -2,122 +2,92 @@
+ 
+ import (
+ 	"encoding/json"
+-	"errors"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"time"
+ 
+ 	"stallmart/internal/fsx"
+ )
+ 
+-// FileStore keeps every order in DATA_DIR/orders.json. Each Put rewrites the
+-// file atomically (temp file + rename) before returning, so a 2xx answer means
+-// the change survives a crash of the process.
++// FileStore keeps one file per order: DATA_DIR/order-SM-000001.json. Each Put
++// atomically replaces that one file; the id sequence is the highest id found.
+ type FileStore struct {
+ 	memIndex
+-	path string
++	dir string
+ }
+ 
+-type fileLine struct {
+-	SKU            string `json:"sku"`
+-	Qty            int    `json:"qty"`
+-	UnitPriceCents int64  `json:"unit_price_cents"`
++type diskOrder struct {
++	ID       string `json:"id"`
++	Customer string `json:"customer"`
++	Lines    []struct {
++		SKU   string `json:"sku"`
++		Qty   int    `json:"qty"`
++		Price int64  `json:"price"`
++	} `json:"lines"`
++	Total   int64     `json:"total"`
++	State   string    `json:"state"`
++	Hold    string    `json:"hold"`
++	Created time.Time `json:"created"`
++	Updated time.Time `json:"updated"`
++	Events  []Event   `json:"events"`
+ }
+ 
+-type fileEvent struct {
+-	Type string    `json:"type"`
+-	At   time.Time `json:"at"`
+-}
+-
+-type fileOrder struct {
+-	ID         string      `json:"id"`
+-	CustomerID string      `json:"customer_id"`
+-	Lines      []fileLine  `json:"lines"`
+-	TotalCents int64       `json:"total_cents"`
+-	State      string      `json:"state"`
+-	HoldID     string      `json:"hold_id"`
+-	CreatedAt  time.Time   `json:"created_at"`
+-	UpdatedAt  time.Time   `json:"updated_at"`
+-	Events     []fileEvent `json:"events"`
+-}
+-
+-type fileState struct {
+-	Version int         `json:"version"`
+-	Seq     int         `json:"seq"`
+-	Orders  []fileOrder `json:"orders"`
+-}
+-
+-// OpenFileStore loads (or creates) the order file in dir. A state file that
+-// cannot be parsed is an error: starting empty would silently lose data.
+ func OpenFileStore(dir string) (*FileStore, error) {
+ 	if err := fsx.PrepareDir(dir); err != nil {
+ 		return nil, err
+ 	}
+-	s := &FileStore{memIndex: newMemIndex(), path: filepath.Join(dir, "orders.json")}
+-	b, err := os.ReadFile(s.path)
+-	if errors.Is(err, os.ErrNotExist) {
+-		return s, nil
+-	}
++	s := &FileStore{memIndex: newMemIndex(), dir: dir}
++	names, err := filepath.Glob(filepath.Join(dir, "order-*.json"))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	var st fileState
+-	if err := json.Unmarshal(b, &st); err != nil {
+-		return nil, fmt.Errorf("corrupt order state %s: %w", s.path, err)
+-	}
+-	s.seq = st.Seq
+-	for _, fo := range st.Orders {
+-		o := Order{ID: fo.ID, CustomerID: fo.CustomerID, TotalCents: fo.TotalCents, State: fo.State,
+-			HoldID: fo.HoldID, CreatedAt: fo.CreatedAt, UpdatedAt: fo.UpdatedAt}
+-		for _, l := range fo.Lines {
+-			o.Lines = append(o.Lines, OrderLine{SKU: l.SKU, Qty: l.Qty, UnitPriceCents: l.UnitPriceCents})
+-		}
+-		for _, e := range fo.Events {
+-			o.Events = append(o.Events, Event{Type: e.Type, At: e.At})
++	for _, n := range names {
++		b, err := os.ReadFile(n)
++		if err != nil {
++			return nil, err
++		}
++		var d diskOrder
++		if err := json.Unmarshal(b, &d); err != nil {
++			return nil, fmt.Errorf("corrupt %s: %w", n, err)
++		}
++		o := Order{ID: d.ID, CustomerID: d.Customer, TotalCents: d.Total, State: d.State, HoldID: d.Hold,
++			CreatedAt: d.Created, UpdatedAt: d.Updated, Events: d.Events}
++		for _, l := range d.Lines {
++			o.Lines = append(o.Lines, OrderLine{l.SKU, l.Qty, l.Price})
+ 		}
+ 		s.orders[o.ID] = o
+-		if n := idNumber(o.ID); n > s.seq {
+-			s.seq = n
++		if k := idNumber(o.ID); k > s.seq {
++			s.seq = k
+ 		}
+ 	}
+ 	return s, nil
+ }
+ 
+-// Put stores the order and rewrites the file; on a write error the in-memory
+-// state is rolled back.
+ func (s *FileStore) Put(o Order) error {
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	prev, had := s.orders[o.ID]
+-	s.orders[o.ID] = o.clone()
+-	if err := s.flushLocked(); err != nil {
+-		if had {
+-			s.orders[o.ID] = prev
+-		} else {
+-			delete(s.orders, o.ID)
+-		}
++	var d diskOrder
++	d.ID, d.Customer, d.Total, d.State, d.Hold = o.ID, o.CustomerID, o.TotalCents, o.State, o.HoldID
++	d.Created, d.Updated, d.Events = o.CreatedAt, o.UpdatedAt, o.Events
++	for _, l := range o.Lines {
++		d.Lines = append(d.Lines, struct {
++			SKU   string `json:"sku"`
++			Qty   int    `json:"qty"`
++			Price int64  `json:"price"`
++		}{l.SKU, l.Qty, l.UnitPriceCents})
++	}
++	b, err := json.Marshal(d)
++	if err != nil {
+ 		return err
+ 	}
+-	return nil
+-}
+-
+-func (s *FileStore) flushLocked() error {
+-	st := fileState{Version: 1, Seq: s.seq, Orders: []fileOrder{}}
+-	for _, o := range s.listLocked("") {
+-		fo := fileOrder{ID: o.ID, CustomerID: o.CustomerID, TotalCents: o.TotalCents, State: o.State,
+-			HoldID: o.HoldID, CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt}
+-		for _, l := range o.Lines {
+-			fo.Lines = append(fo.Lines, fileLine{l.SKU, l.Qty, l.UnitPriceCents})
+-		}
+-		for _, e := range o.Events {
+-			fo.Events = append(fo.Events, fileEvent{e.Type, e.At})
+-		}
+-		st.Orders = append(st.Orders, fo)
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if strings.ContainsAny(o.ID, "/\\") {
++		return fmt.Errorf("bad id %q", o.ID)
+ 	}
+-	b, err := json.MarshalIndent(st, "", " ")
+-	if err != nil {
++	if err := fsx.WriteFileAtomic(filepath.Join(s.dir, "order-"+o.ID+".json"), b); err != nil {
+ 		return err
+ 	}
+-	return fsx.WriteFileAtomic(s.path, b)
++	s.orders[o.ID] = o.clone()
++	return nil
+ }
+--- a/internal/order/filestore_test.go
++++ /dev/null
+@@ -1,50 +0,0 @@
+-package order
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"testing"
+-	"time"
+-)
+-
+-func TestFileStoreRoundTripAndSeq(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+-	for i := 0; i < 3; i++ {
+-		o := Order{ID: s.NextID(), CustomerID: "c", Lines: []OrderLine{{"A", 2, 199}}, TotalCents: 398,
+-			State: StateNew, HoldID: "hold-000001", CreatedAt: now, UpdatedAt: now, Events: []Event{{"created", now}}}
+-		if err := s.Put(o); err != nil {
+-			t.Fatal(err)
+-		}
+-	}
+-	os.WriteFile(filepath.Join(dir, "orders.json.123.tmp"), []byte("{"), 0o644)
+-	s2, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if got := len(s2.List("")); got != 3 {
+-		t.Fatalf("want 3 orders, got %d", got)
+-	}
+-	o, _ := s2.Get("SM-000002")
+-	if o.TotalCents != 398 || !o.CreatedAt.Equal(now) || len(o.Events) != 1 {
+-		t.Fatalf("round trip: %+v", o)
+-	}
+-	if id := s2.NextID(); id != "SM-000004" {
+-		t.Fatalf("next id after reopen = %s", id)
+-	}
+-	if m, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(m) != 0 {
+-		t.Fatalf("stale tmp files left: %v", m)
+-	}
+-}
+-
+-func TestFileStoreCorruptFileIsAnError(t *testing.T) {
+-	dir := t.TempDir()
+-	os.WriteFile(filepath.Join(dir, "orders.json"), []byte(`{"orders":[`), 0o644)
+-	if _, err := OpenFileStore(dir); err == nil {
+-		t.Fatal("want an error for a corrupt state file")
+-	}
+-}

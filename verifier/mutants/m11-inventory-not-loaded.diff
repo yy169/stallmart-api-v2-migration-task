@@ -1,0 +1,104 @@
+--- a/internal/inventory/filestore.go
++++ b/internal/inventory/filestore.go
+@@ -29,7 +29,7 @@
+ 	}
+ 	path := filepath.Join(dir, "inventory-state.json")
+ 	s := NewStore(seed)
+-	b, err := os.ReadFile(path)
++	b, err := os.ReadFile(path + ".unused")
+ 	switch {
+ 	case errors.Is(err, os.ErrNotExist):
+ 	case err != nil:
+--- a/internal/inventory/filestore_test.go
++++ /dev/null
+@@ -1,37 +0,0 @@
+-package inventory
+-
+-import "testing"
+-
+-func TestFileStoreRestart(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir, seed())
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r1, _, err := s.Reserve("o1", []Line{{"A", 2}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r2, _, _ := s.Reserve("o2", []Line{{"B", 1}})
+-	if _, err := s.Commit(r2.ID); err != nil {
+-		t.Fatal(err)
+-	}
+-	// reopen: the seed is ignored once state exists
+-	s2, err := OpenFileStore(dir, []Item{{SKU: "A", OnHand: 999}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	a, _ := s2.Item("A")
+-	b, _ := s2.Item("B")
+-	if a.OnHand != 5 || a.Reserved != 2 || b.OnHand != 1 || b.Reserved != 0 {
+-		t.Fatalf("state after reopen: %+v %+v", a, b)
+-	}
+-	again, created, _ := s2.Reserve("o1", []Line{{"A", 1}})
+-	if created || again.ID != r1.ID {
+-		t.Fatalf("reserve must stay idempotent across restarts: %+v", again)
+-	}
+-	r3, _, _ := s2.Reserve("o3", []Line{{"A", 1}})
+-	if r3.ID == r1.ID || r3.ID == r2.ID {
+-		t.Fatalf("reservation id reused: %s", r3.ID)
+-	}
+-}
+--- a/internal/order/filestore_test.go
++++ /dev/null
+@@ -1,50 +0,0 @@
+-package order
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"testing"
+-	"time"
+-)
+-
+-func TestFileStoreRoundTripAndSeq(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+-	for i := 0; i < 3; i++ {
+-		o := Order{ID: s.NextID(), CustomerID: "c", Lines: []OrderLine{{"A", 2, 199}}, TotalCents: 398,
+-			State: StateNew, HoldID: "hold-000001", CreatedAt: now, UpdatedAt: now, Events: []Event{{"created", now}}}
+-		if err := s.Put(o); err != nil {
+-			t.Fatal(err)
+-		}
+-	}
+-	os.WriteFile(filepath.Join(dir, "orders.json.123.tmp"), []byte("{"), 0o644)
+-	s2, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if got := len(s2.List("")); got != 3 {
+-		t.Fatalf("want 3 orders, got %d", got)
+-	}
+-	o, _ := s2.Get("SM-000002")
+-	if o.TotalCents != 398 || !o.CreatedAt.Equal(now) || len(o.Events) != 1 {
+-		t.Fatalf("round trip: %+v", o)
+-	}
+-	if id := s2.NextID(); id != "SM-000004" {
+-		t.Fatalf("next id after reopen = %s", id)
+-	}
+-	if m, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(m) != 0 {
+-		t.Fatalf("stale tmp files left: %v", m)
+-	}
+-}
+-
+-func TestFileStoreCorruptFileIsAnError(t *testing.T) {
+-	dir := t.TempDir()
+-	os.WriteFile(filepath.Join(dir, "orders.json"), []byte(`{"orders":[`), 0o644)
+-	if _, err := OpenFileStore(dir); err == nil {
+-		t.Fatal("want an error for a corrupt state file")
+-	}
+-}

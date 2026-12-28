@@ -1,0 +1,980 @@
+--- a/cmd/inventory-svc/main.go
++++ b/cmd/inventory-svc/main.go
+@@ -2,6 +2,9 @@
+ //
+ //	INVENTORY_ADDR  listen address (default :8081)
+ //	INVENTORY_FILE  seed data      (default data/inventory.json)
++//	STORE           memory (default) | file
++//	DATA_DIR        directory for STORE=file (required then); the seed is only
++//	                used when the directory holds no state yet
+ package main
+ 
+ import (
+@@ -26,11 +29,26 @@
+ 	if err != nil {
+ 		log.Fatalf("load seed: %v", err)
+ 	}
++	var store *inventory.Store
++	switch st := os.Getenv("STORE"); st {
++	case "", "memory":
++		store = inventory.NewStore(seed)
++	case "file":
++		dir := os.Getenv("DATA_DIR")
++		if dir == "" {
++			log.Fatal("STORE=file needs DATA_DIR")
++		}
++		if store, err = inventory.OpenFileStore(dir, seed); err != nil {
++			log.Fatalf("open file store: %v", err)
++		}
++	default:
++		log.Fatalf("unknown STORE %q (want memory or file)", st)
++	}
+ 	srv := &http.Server{
+ 		Addr:              addr,
+-		Handler:           inventory.Handler(inventory.NewStore(seed)),
++		Handler:           inventory.Handler(store),
+ 		ReadHeaderTimeout: 5 * time.Second,
+ 	}
+-	log.Printf("inventory-svc listening on %s (%d items)", addr, len(seed))
++	log.Printf("inventory-svc listening on %s (%d items)", addr, len(store.Items()))
+ 	log.Fatal(srv.ListenAndServe())
+ }
+--- a/cmd/order-svc/main.go
++++ b/cmd/order-svc/main.go
+@@ -1,8 +1,10 @@
+-// Command order-svc serves the stallmart order API (v1).
++// Command order-svc serves the stallmart order API (v2, and the deprecated v1).
+ //
+ //	ORDER_ADDR     listen address        (default :8080)
+ //	INVENTORY_URL  inventory-svc base URL (default http://127.0.0.1:8081)
+ //	CATALOG_FILE   price list            (default data/catalog.json)
++//	STORE          memory (default) | file
++//	DATA_DIR       directory for STORE=file (required then)
+ package main
+ 
+ import (
+@@ -28,7 +30,24 @@
+ 	if err != nil {
+ 		log.Fatalf("load catalog: %v", err)
+ 	}
+-	svc := order.NewService(order.NewStore(), order.NewInventoryClient(invURL), catalog)
++	var repo order.Repository
++	switch st := os.Getenv("STORE"); st {
++	case "", "memory":
++		repo = order.NewMemoryStore()
++	case "file":
++		dir := os.Getenv("DATA_DIR")
++		if dir == "" {
++			log.Fatal("STORE=file needs DATA_DIR")
++		}
++		fs, err := order.OpenFileStore(dir)
++		if err != nil {
++			log.Fatalf("open file store: %v", err)
++		}
++		repo = fs
++	default:
++		log.Fatalf("unknown STORE %q (want memory or file)", st)
++	}
++	svc := order.NewService(repo, order.NewInventoryClient(invURL), catalog)
+ 	srv := &http.Server{
+ 		Addr:              addr,
+ 		Handler:           order.Handler(svc),
+--- a/internal/fsx/atomic.go
++++ b/internal/fsx/atomic.go
+@@ -0,0 +1,61 @@
++// Package fsx holds the file helpers used by the file-backed stores.
++package fsx
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// WriteFileAtomic replaces path with data so that readers only ever see the old
++// or the new content: write to a *.tmp file in the same directory, fsync it,
++// then rename it over path.
++func WriteFileAtomic(path string, data []byte) error {
++	dir := filepath.Dir(path)
++	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
++	if err != nil {
++		return err
++	}
++	tmp := f.Name()
++	if _, err := f.Write(data); err != nil {
++		f.Close()
++		os.Remove(tmp)
++		return err
++	}
++	if err := f.Sync(); err != nil {
++		f.Close()
++		os.Remove(tmp)
++		return err
++	}
++	if err := f.Close(); err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	if err := os.Rename(tmp, path); err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	if d, err := os.Open(dir); err == nil {
++		_ = d.Sync()
++		d.Close()
++	}
++	return nil
++}
++
++// PrepareDir creates dir if needed and removes leftover *.tmp files from an
++// interrupted write. They are never read.
++func PrepareDir(dir string) error {
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return err
++	}
++	ents, err := os.ReadDir(dir)
++	if err != nil {
++		return err
++	}
++	for _, e := range ents {
++		if !e.IsDir() && strings.HasSuffix(e.Name(), ".tmp") {
++			_ = os.Remove(filepath.Join(dir, e.Name()))
++		}
++	}
++	return nil
++}
+--- a/internal/inventory/filestore.go
++++ b/internal/inventory/filestore.go
+@@ -0,0 +1,77 @@
++package inventory
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++
++	"stallmart/internal/fsx"
++)
++
++type fileState struct {
++	Version      int           `json:"version"`
++	Seq          int           `json:"seq"`
++	Items        []Item        `json:"items"`
++	Reservations []Reservation `json:"reservations"`
++}
++
++// OpenFileStore returns a Store persisted in dir/inventory-state.json. When the
++// file does not exist yet the store starts from seed; afterwards the file wins
++// and the seed is ignored. A state file that cannot be parsed is an error.
++func OpenFileStore(dir string, seed []Item) (*Store, error) {
++	if err := fsx.PrepareDir(dir); err != nil {
++		return nil, err
++	}
++	path := filepath.Join(dir, "inventory-state.json")
++	s := NewStore(seed)
++	b, err := os.ReadFile(path)
++	switch {
++	case errors.Is(err, os.ErrNotExist):
++	case err != nil:
++		return nil, err
++	default:
++		var st fileState
++		if err := json.Unmarshal(b, &st); err != nil {
++			return nil, fmt.Errorf("corrupt inventory state %s: %w", path, err)
++		}
++		s = NewStore(nil)
++		for _, it := range st.Items {
++			it := it
++			s.items[it.SKU] = &it
++		}
++		s.seq = st.Seq
++		for _, r := range st.Reservations {
++			r := r
++			s.res[r.ID] = &r
++			s.byOrder[r.OrderID] = r.ID
++			if n, err := strconv.Atoi(strings.TrimPrefix(r.ID, "hold-")); err == nil && n > s.seq {
++				s.seq = n
++			}
++		}
++	}
++	s.save = func() error {
++		st := fileState{Version: 1, Seq: s.seq, Items: []Item{}, Reservations: []Reservation{}}
++		for _, it := range s.items {
++			st.Items = append(st.Items, *it)
++		}
++		for _, r := range s.res {
++			st.Reservations = append(st.Reservations, copyRes(r))
++		}
++		sort.Slice(st.Items, func(i, j int) bool { return st.Items[i].SKU < st.Items[j].SKU })
++		sort.Slice(st.Reservations, func(i, j int) bool { return st.Reservations[i].ID < st.Reservations[j].ID })
++		b, err := json.MarshalIndent(st, "", " ")
++		if err != nil {
++			return err
++		}
++		return fsx.WriteFileAtomic(path, b)
++	}
++	if err := s.save(); err != nil { // write the initial state right away
++		return nil, err
++	}
++	return s, nil
++}
+--- a/internal/inventory/filestore_test.go
++++ b/internal/inventory/filestore_test.go
+@@ -0,0 +1,37 @@
++package inventory
++
++import "testing"
++
++func TestFileStoreRestart(t *testing.T) {
++	dir := t.TempDir()
++	s, err := OpenFileStore(dir, seed())
++	if err != nil {
++		t.Fatal(err)
++	}
++	r1, _, err := s.Reserve("o1", []Line{{"A", 2}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	r2, _, _ := s.Reserve("o2", []Line{{"B", 1}})
++	if _, err := s.Commit(r2.ID); err != nil {
++		t.Fatal(err)
++	}
++	// reopen: the seed is ignored once state exists
++	s2, err := OpenFileStore(dir, []Item{{SKU: "A", OnHand: 999}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	a, _ := s2.Item("A")
++	b, _ := s2.Item("B")
++	if a.OnHand != 5 || a.Reserved != 2 || b.OnHand != 1 || b.Reserved != 0 {
++		t.Fatalf("state after reopen: %+v %+v", a, b)
++	}
++	again, created, _ := s2.Reserve("o1", []Line{{"A", 1}})
++	if created || again.ID != r1.ID {
++		t.Fatalf("reserve must stay idempotent across restarts: %+v", again)
++	}
++	r3, _, _ := s2.Reserve("o3", []Line{{"A", 1}})
++	if r3.ID == r1.ID || r3.ID == r2.ID {
++		t.Fatalf("reservation id reused: %s", r3.ID)
++	}
++}
+--- a/internal/inventory/store.go
++++ b/internal/inventory/store.go
+@@ -61,6 +61,9 @@
+ 	byOrder map[string]string
+ 	seq     int
+ 	now     func() time.Time
++	// save, when set (STORE=file), persists the whole state; it runs under mu
++	// after every change and before the change is reported as done.
++	save func() error
+ }
+ 
+ // NewStore builds a store from seed items.
+@@ -192,6 +195,15 @@
+ 	}
+ 	s.res[r.ID] = r
+ 	s.byOrder[orderID] = r.ID
++	if err := s.saveLocked(); err != nil {
++		for _, l := range merged {
++			s.items[l.SKU].Reserved -= l.Qty
++		}
++		delete(s.res, r.ID)
++		delete(s.byOrder, orderID)
++		s.seq--
++		return Reservation{}, false, err
++	}
+ 	return copyRes(r), true, nil
+ }
+ 
+@@ -213,10 +225,27 @@
+ 			it.Reserved -= l.Qty
+ 			it.OnHand -= l.Qty
+ 		}
++		prevAt := r.UpdatedAt
+ 		r.Status = StatusCommitted
+ 		r.UpdatedAt = s.now().UTC()
++		if err := s.saveLocked(); err != nil {
++			for _, l := range r.Lines {
++				it := s.items[l.SKU]
++				it.Reserved += l.Qty
++				it.OnHand += l.Qty
++			}
++			r.Status, r.UpdatedAt = StatusActive, prevAt
++			return Reservation{}, err
++		}
+ 		return copyRes(r), nil
+ 	default:
+ 		return Reservation{}, fmt.Errorf("%w: reservation is %s", ErrInvalidState, r.Status)
+ 	}
+ }
++
++func (s *Store) saveLocked() error {
++	if s.save == nil {
++		return nil
++	}
++	return s.save()
++}
+--- a/internal/order/filestore.go
++++ b/internal/order/filestore.go
+@@ -0,0 +1,123 @@
++package order
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"time"
++
++	"stallmart/internal/fsx"
++)
++
++// FileStore keeps every order in DATA_DIR/orders.json. Each Put rewrites the
++// file atomically (temp file + rename) before returning, so a 2xx answer means
++// the change survives a crash of the process.
++type FileStore struct {
++	memIndex
++	path string
++}
++
++type fileLine struct {
++	SKU            string `json:"sku"`
++	Qty            int    `json:"qty"`
++	UnitPriceCents int64  `json:"unit_price_cents"`
++}
++
++type fileEvent struct {
++	Type string    `json:"type"`
++	At   time.Time `json:"at"`
++}
++
++type fileOrder struct {
++	ID         string      `json:"id"`
++	CustomerID string      `json:"customer_id"`
++	Lines      []fileLine  `json:"lines"`
++	TotalCents int64       `json:"total_cents"`
++	State      string      `json:"state"`
++	HoldID     string      `json:"hold_id"`
++	CreatedAt  time.Time   `json:"created_at"`
++	UpdatedAt  time.Time   `json:"updated_at"`
++	Events     []fileEvent `json:"events"`
++}
++
++type fileState struct {
++	Version int         `json:"version"`
++	Seq     int         `json:"seq"`
++	Orders  []fileOrder `json:"orders"`
++}
++
++// OpenFileStore loads (or creates) the order file in dir. A state file that
++// cannot be parsed is an error: starting empty would silently lose data.
++func OpenFileStore(dir string) (*FileStore, error) {
++	if err := fsx.PrepareDir(dir); err != nil {
++		return nil, err
++	}
++	s := &FileStore{memIndex: newMemIndex(), path: filepath.Join(dir, "orders.json")}
++	b, err := os.ReadFile(s.path)
++	if errors.Is(err, os.ErrNotExist) {
++		return s, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	var st fileState
++	if err := json.Unmarshal(b, &st); err != nil {
++		return nil, fmt.Errorf("corrupt order state %s: %w", s.path, err)
++	}
++	s.seq = st.Seq
++	for _, fo := range st.Orders {
++		o := Order{ID: fo.ID, CustomerID: fo.CustomerID, TotalCents: fo.TotalCents, State: fo.State,
++			HoldID: fo.HoldID, CreatedAt: fo.CreatedAt, UpdatedAt: fo.UpdatedAt}
++		for _, l := range fo.Lines {
++			o.Lines = append(o.Lines, OrderLine{SKU: l.SKU, Qty: l.Qty, UnitPriceCents: l.UnitPriceCents})
++		}
++		for _, e := range fo.Events {
++			o.Events = append(o.Events, Event{Type: e.Type, At: e.At})
++		}
++		s.orders[o.ID] = o
++		if n := idNumber(o.ID); n > s.seq {
++			s.seq = n
++		}
++	}
++	return s, nil
++}
++
++// Put stores the order and rewrites the file; on a write error the in-memory
++// state is rolled back.
++func (s *FileStore) Put(o Order) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	prev, had := s.orders[o.ID]
++	s.orders[o.ID] = o.clone()
++	if err := s.flushLocked(); err != nil {
++		if had {
++			s.orders[o.ID] = prev
++		} else {
++			delete(s.orders, o.ID)
++		}
++		return err
++	}
++	return nil
++}
++
++func (s *FileStore) flushLocked() error {
++	st := fileState{Version: 1, Seq: s.seq, Orders: []fileOrder{}}
++	for _, o := range s.listLocked("") {
++		fo := fileOrder{ID: o.ID, CustomerID: o.CustomerID, TotalCents: o.TotalCents, State: o.State,
++			HoldID: o.HoldID, CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt}
++		for _, l := range o.Lines {
++			fo.Lines = append(fo.Lines, fileLine{l.SKU, l.Qty, l.UnitPriceCents})
++		}
++		for _, e := range o.Events {
++			fo.Events = append(fo.Events, fileEvent{e.Type, e.At})
++		}
++		st.Orders = append(st.Orders, fo)
++	}
++	b, err := json.MarshalIndent(st, "", " ")
++	if err != nil {
++		return err
++	}
++	return fsx.WriteFileAtomic(s.path, b)
++}
+--- a/internal/order/filestore_test.go
++++ b/internal/order/filestore_test.go
+@@ -0,0 +1,50 @@
++package order
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestFileStoreRoundTripAndSeq(t *testing.T) {
++	dir := t.TempDir()
++	s, err := OpenFileStore(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
++	for i := 0; i < 3; i++ {
++		o := Order{ID: s.NextID(), CustomerID: "c", Lines: []OrderLine{{"A", 2, 199}}, TotalCents: 398,
++			State: StateNew, HoldID: "hold-000001", CreatedAt: now, UpdatedAt: now, Events: []Event{{"created", now}}}
++		if err := s.Put(o); err != nil {
++			t.Fatal(err)
++		}
++	}
++	os.WriteFile(filepath.Join(dir, "orders.json.123.tmp"), []byte("{"), 0o644)
++	s2, err := OpenFileStore(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := len(s2.List("")); got != 3 {
++		t.Fatalf("want 3 orders, got %d", got)
++	}
++	o, _ := s2.Get("SM-000002")
++	if o.TotalCents != 398 || !o.CreatedAt.Equal(now) || len(o.Events) != 1 {
++		t.Fatalf("round trip: %+v", o)
++	}
++	if id := s2.NextID(); id != "SM-000004" {
++		t.Fatalf("next id after reopen = %s", id)
++	}
++	if m, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(m) != 0 {
++		t.Fatalf("stale tmp files left: %v", m)
++	}
++}
++
++func TestFileStoreCorruptFileIsAnError(t *testing.T) {
++	dir := t.TempDir()
++	os.WriteFile(filepath.Join(dir, "orders.json"), []byte(`{"orders":[`), 0o644)
++	if _, err := OpenFileStore(dir); err == nil {
++		t.Fatal("want an error for a corrupt state file")
++	}
++}
+--- a/internal/order/http.go
++++ b/internal/order/http.go
+@@ -0,0 +1,41 @@
++package order
++
++import (
++	"net/http"
++	"strings"
++
++	"stallmart/internal/httpx"
++)
++
++// Handler returns the order service's HTTP routes: /healthz, the deprecated
++// API v1 and API v2.
++func Handler(s *Service) http.Handler {
++	mux := http.NewServeMux()
++	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
++		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "order"})
++	})
++	registerV1(mux, s)
++	registerV2(mux, s)
++	return deprecateV1(mux)
++}
++
++// successorPath maps a v1 path to the v2 path of the same resource.
++func successorPath(v1 string) string {
++	p := "/api/v2/" + strings.TrimPrefix(v1, "/api/v1/")
++	if strings.HasSuffix(p, "/history") {
++		p = strings.TrimSuffix(p, "/history") + "/events"
++	}
++	return p
++}
++
++// deprecateV1 marks every /api/v1/ response as deprecated (RFC 9745 style
++// Deprecation header plus a successor-version link).
++func deprecateV1(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
++			w.Header().Set("Deprecation", "true")
++			w.Header().Set("Link", "<"+successorPath(r.URL.Path)+`>; rel="successor-version"`)
++		}
++		next.ServeHTTP(w, r)
++	})
++}
+--- a/internal/order/http_v1.go
++++ b/internal/order/http_v1.go
+@@ -51,12 +51,8 @@
+ 	}
+ }
+ 
+-// Handler returns the order service's HTTP routes.
+-func Handler(s *Service) http.Handler {
+-	mux := http.NewServeMux()
+-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+-		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "order"})
+-	})
++// registerV1 mounts the frozen API v1 routes.
++func registerV1(mux *http.ServeMux, s *Service) {
+ 	mux.HandleFunc("POST /api/v1/orders", func(w http.ResponseWriter, r *http.Request) {
+ 		var req struct {
+ 			Buyer string `json:"buyer"`
+@@ -124,7 +120,6 @@
+ 		}
+ 		httpx.WriteJSON(w, http.StatusOK, toV1(o))
+ 	})
+-	return mux
+ }
+ 
+ // writeV1Err writes the legacy error body {"error_code": "...", "error": "..."}.
+--- a/internal/order/http_v2.go
++++ b/internal/order/http_v2.go
+@@ -0,0 +1,203 @@
++package order
++
++import (
++	"encoding/base64"
++	"errors"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"stallmart/internal/httpx"
++)
++
++// Wire format of API v2.
++
++type money struct {
++	Amount   int64  `json:"amount"` // minor units (fen)
++	Currency string `json:"currency"`
++}
++
++type v2Line struct {
++	SKU       string `json:"sku"`
++	Quantity  int    `json:"quantity"`
++	UnitPrice money  `json:"unit_price"`
++	LineTotal money  `json:"line_total"`
++}
++
++type v2Order struct {
++	ID            string   `json:"id"`
++	CustomerID    string   `json:"customer_id"`
++	Status        string   `json:"status"`
++	Lines         []v2Line `json:"lines"`
++	Total         money    `json:"total"`
++	ReservationID string   `json:"reservation_id"`
++	CreatedAt     string   `json:"created_at"`
++	UpdatedAt     string   `json:"updated_at"`
++}
++
++type v2Event struct {
++	Type string `json:"type"`
++	At   string `json:"at"`
++}
++
++var v2Status = map[string]string{
++	StateNew:     "pending_payment",
++	StatePaid:    "paid",
++	StateShipped: "shipped",
++}
++
++func ts(t time.Time) string { return t.UTC().Format(time.RFC3339) }
++
++func toV2(o Order) v2Order {
++	lines := make([]v2Line, 0, len(o.Lines))
++	for _, l := range o.Lines {
++		lines = append(lines, v2Line{
++			SKU:       l.SKU,
++			Quantity:  l.Qty,
++			UnitPrice: money{l.UnitPriceCents, Currency},
++			LineTotal: money{l.UnitPriceCents * int64(l.Qty), Currency},
++		})
++	}
++	return v2Order{
++		ID:            o.ID,
++		CustomerID:    o.CustomerID,
++		Status:        v2Status[o.State],
++		Lines:         lines,
++		Total:         money{o.TotalCents, Currency},
++		ReservationID: o.HoldID,
++		CreatedAt:     ts(o.CreatedAt),
++		UpdatedAt:     ts(o.UpdatedAt),
++	}
++}
++
++const cursorPrefix = "after:"
++
++func encodeCursor(lastID string) string {
++	return base64.RawURLEncoding.EncodeToString([]byte(cursorPrefix + lastID))
++}
++
++func decodeCursor(c string) (string, bool) {
++	b, err := base64.RawURLEncoding.DecodeString(c)
++	if err != nil || !strings.HasPrefix(string(b), cursorPrefix) {
++		return "", false
++	}
++	return strings.TrimPrefix(string(b), cursorPrefix), true
++}
++
++func registerV2(mux *http.ServeMux, s *Service) {
++	mux.HandleFunc("POST /api/v2/orders", func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			CustomerID string `json:"customer_id"`
++			Lines      []struct {
++				SKU      string `json:"sku"`
++				Quantity int    `json:"quantity"`
++			} `json:"lines"`
++		}
++		if err := httpx.DecodeJSON(r, &req, false); err != nil {
++			httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "invalid JSON body: "+err.Error())
++			return
++		}
++		lines := make([]Line, 0, len(req.Lines))
++		for _, l := range req.Lines {
++			lines = append(lines, Line{SKU: l.SKU, Qty: l.Quantity})
++		}
++		o, err := s.CreateV2(r.Context(), req.CustomerID, lines)
++		if err != nil {
++			v2Err(w, err)
++			return
++		}
++		w.Header().Set("Location", "/api/v2/orders/"+o.ID)
++		httpx.WriteJSON(w, http.StatusCreated, toV2(o))
++	})
++	mux.HandleFunc("GET /api/v2/orders", func(w http.ResponseWriter, r *http.Request) {
++		q := r.URL.Query()
++		limit := 20
++		if v := q.Get("limit"); v != "" {
++			n, err := strconv.Atoi(v)
++			if err != nil || n < 1 || n > 100 {
++				httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", "limit must be an integer between 1 and 100")
++				return
++			}
++			limit = n
++		}
++		after := ""
++		if c := q.Get("cursor"); c != "" {
++			id, ok := decodeCursor(c)
++			if !ok {
++				httpx.WriteError(w, http.StatusBadRequest, "INVALID_CURSOR", "cursor is not valid")
++				return
++			}
++			after = id
++		}
++		all := s.List(q.Get("customer_id"))
++		page := make([]v2Order, 0, limit)
++		var next any
++		for _, o := range all {
++			if o.ID <= after {
++				continue
++			}
++			if len(page) == limit {
++				next = encodeCursor(page[len(page)-1].ID)
++				break
++			}
++			page = append(page, toV2(o))
++		}
++		httpx.WriteJSON(w, http.StatusOK, map[string]any{"orders": page, "next_cursor": next})
++	})
++	mux.HandleFunc("GET /api/v2/orders/{id}", func(w http.ResponseWriter, r *http.Request) {
++		o, err := s.Get(r.PathValue("id"))
++		if err != nil {
++			v2Err(w, err)
++			return
++		}
++		httpx.WriteJSON(w, http.StatusOK, toV2(o))
++	})
++	mux.HandleFunc("GET /api/v2/orders/{id}/events", func(w http.ResponseWriter, r *http.Request) {
++		o, err := s.Get(r.PathValue("id"))
++		if err != nil {
++			v2Err(w, err)
++			return
++		}
++		evs := make([]v2Event, 0, len(o.Events))
++		for _, e := range o.Events {
++			evs = append(evs, v2Event{Type: e.Type, At: ts(e.At)})
++		}
++		httpx.WriteJSON(w, http.StatusOK, map[string]any{"order_id": o.ID, "events": evs})
++	})
++	mux.HandleFunc("POST /api/v2/orders/{id}/pay", func(w http.ResponseWriter, r *http.Request) {
++		o, err := s.Pay(r.Context(), r.PathValue("id"))
++		if err != nil {
++			v2Err(w, err)
++			return
++		}
++		httpx.WriteJSON(w, http.StatusOK, toV2(o))
++	})
++	mux.HandleFunc("POST /api/v2/orders/{id}/ship", func(w http.ResponseWriter, r *http.Request) {
++		o, err := s.Ship(r.PathValue("id"))
++		if err != nil {
++			v2Err(w, err)
++			return
++		}
++		httpx.WriteJSON(w, http.StatusOK, toV2(o))
++	})
++}
++
++func v2Err(w http.ResponseWriter, err error) {
++	switch {
++	case errors.Is(err, ErrNotFound):
++		httpx.WriteError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
++	case errors.Is(err, ErrValidation):
++		httpx.WriteError(w, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
++	case errors.Is(err, ErrUnknownSKU):
++		httpx.WriteError(w, http.StatusBadRequest, "UNKNOWN_SKU", err.Error())
++	case errors.Is(err, ErrInsufficient):
++		httpx.WriteError(w, http.StatusConflict, "INSUFFICIENT_STOCK", err.Error())
++	case errors.Is(err, ErrInvalidState):
++		httpx.WriteError(w, http.StatusConflict, "INVALID_STATE", err.Error())
++	case errors.Is(err, ErrInventoryUnavailable):
++		httpx.WriteError(w, http.StatusBadGateway, "INVENTORY_UNAVAILABLE", err.Error())
++	default:
++		httpx.WriteError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
++	}
++}
+--- a/internal/order/service.go
++++ b/internal/order/service.go
+@@ -26,7 +26,7 @@
+ 
+ // Service holds the order use cases.
+ type Service struct {
+-	store   *Store
++	store   Repository
+ 	inv     Inventory
+ 	catalog map[string]int64
+ 	now     func() time.Time
+@@ -36,7 +36,7 @@
+ }
+ 
+ // NewService wires a service.
+-func NewService(store *Store, inv Inventory, catalog map[string]int64) *Service {
++func NewService(store Repository, inv Inventory, catalog map[string]int64) *Service {
+ 	return &Service{store: store, inv: inv, catalog: catalog, now: time.Now, locks: map[string]*sync.Mutex{}}
+ }
+ 
+@@ -65,9 +65,19 @@
+ // List returns orders sorted by id, optionally for one customer.
+ func (s *Service) List(customerID string) []Order { return s.store.List(customerID) }
+ 
+-// Create prices the lines, holds stock and stores a NEW order. Lines are
+-// checked one by one, in request order.
++// Create prices the lines, holds stock and stores a NEW order (API v1 rules:
++// lines are checked one by one, in request order).
+ func (s *Service) Create(ctx context.Context, customerID string, lines []Line) (Order, error) {
++	return s.create(ctx, customerID, lines, false)
++}
++
++// CreateV2 is Create with the API v2 validation order: every line is checked
++// for shape (sku, quantity) before any sku is looked up in the catalog.
++func (s *Service) CreateV2(ctx context.Context, customerID string, lines []Line) (Order, error) {
++	return s.create(ctx, customerID, lines, true)
++}
++
++func (s *Service) create(ctx context.Context, customerID string, lines []Line, shapeFirst bool) (Order, error) {
+ 	customerID = strings.TrimSpace(customerID)
+ 	if customerID == "" {
+ 		return Order{}, fmt.Errorf("%w: customer is required", ErrValidation)
+@@ -75,12 +85,20 @@
+ 	if len(lines) == 0 {
+ 		return Order{}, fmt.Errorf("%w: at least one line is required", ErrValidation)
+ 	}
++	badShape := func(l Line) bool { return l.SKU == "" || l.Qty <= 0 }
++	if shapeFirst {
++		for _, l := range lines {
++			if badShape(l) {
++				return Order{}, fmt.Errorf("%w: each line needs a sku and a quantity > 0", ErrValidation)
++			}
++		}
++	}
+ 	var (
+ 		priced []OrderLine
+ 		total  int64
+ 	)
+ 	for _, l := range lines {
+-		if l.SKU == "" || l.Qty <= 0 {
++		if badShape(l) {
+ 			return Order{}, fmt.Errorf("%w: each line needs a sku and a quantity > 0", ErrValidation)
+ 		}
+ 		p, ok := s.catalog[l.SKU]
+@@ -107,7 +125,9 @@
+ 		UpdatedAt:  now,
+ 		Events:     []Event{{Type: "created", At: now}},
+ 	}
+-	s.store.Put(o)
++	if err := s.store.Put(o); err != nil {
++		return Order{}, fmt.Errorf("save order: %w", err)
++	}
+ 	return o, nil
+ }
+ 
+@@ -128,7 +148,9 @@
+ 	o.State = StatePaid
+ 	o.UpdatedAt = now
+ 	o.Events = append(o.Events, Event{Type: "paid", At: now})
+-	s.store.Put(o)
++	if err := s.store.Put(o); err != nil {
++		return Order{}, fmt.Errorf("save order: %w", err)
++	}
+ 	return o, nil
+ }
+ 
+@@ -146,7 +168,9 @@
+ 	o.State = StateShipped
+ 	o.UpdatedAt = now
+ 	o.Events = append(o.Events, Event{Type: "shipped", At: now})
+-	s.store.Put(o)
++	if err := s.store.Put(o); err != nil {
++		return Order{}, fmt.Errorf("save order: %w", err)
++	}
+ 	return o, nil
+ }
+ 
+--- a/internal/order/store.go
++++ b/internal/order/store.go
+@@ -3,36 +3,52 @@
+ import (
+ 	"fmt"
+ 	"sort"
++	"strconv"
++	"strings"
+ 	"sync"
+ )
+ 
+-// Store is the in-memory order repository.
+-type Store struct {
++// Repository is where orders live. Implementations: MemoryStore and FileStore.
++type Repository interface {
++	// NextID allocates a new, never used order id (SM-000001, SM-000002, ...).
++	NextID() string
++	// Put inserts or replaces an order; when it returns nil the order is durable
++	// as far as the implementation promises.
++	Put(o Order) error
++	// Get returns a copy of one order.
++	Get(id string) (Order, bool)
++	// List returns copies of all orders (optionally for one customer) sorted by id.
++	List(customerID string) []Order
++}
++
++func formatID(n int) string { return fmt.Sprintf("SM-%06d", n) }
++
++// idNumber parses SM-000042 -> 42 (0 when the id has another shape).
++func idNumber(id string) int {
++	n, err := strconv.Atoi(strings.TrimPrefix(id, "SM-"))
++	if err != nil || !strings.HasPrefix(id, "SM-") {
++		return 0
++	}
++	return n
++}
++
++// memIndex is the in-memory part shared by both repositories.
++type memIndex struct {
+ 	mu     sync.Mutex
+ 	orders map[string]Order
+ 	seq    int
+ }
+ 
+-// NewStore returns an empty store.
+-func NewStore() *Store { return &Store{orders: make(map[string]Order)} }
++func newMemIndex() memIndex { return memIndex{orders: make(map[string]Order)} }
+ 
+-// NextID allocates an order id: SM-000001, SM-000002, ...
+-func (s *Store) NextID() string {
++func (s *memIndex) NextID() string {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	s.seq++
+-	return fmt.Sprintf("SM-%06d", s.seq)
+-}
+-
+-// Put inserts or replaces an order.
+-func (s *Store) Put(o Order) {
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-	s.orders[o.ID] = o.clone()
++	return formatID(s.seq)
+ }
+ 
+-// Get returns a copy of one order.
+-func (s *Store) Get(id string) (Order, bool) {
++func (s *memIndex) Get(id string) (Order, bool) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	o, ok := s.orders[id]
+@@ -42,10 +58,13 @@
+ 	return o.clone(), true
+ }
+ 
+-// List returns orders, optionally filtered by customer, sorted by id.
+-func (s *Store) List(customerID string) []Order {
++func (s *memIndex) List(customerID string) []Order {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
++	return s.listLocked(customerID)
++}
++
++func (s *memIndex) listLocked(customerID string) []Order {
+ 	out := []Order{}
+ 	for _, o := range s.orders {
+ 		if customerID == "" || o.CustomerID == customerID {
+@@ -55,3 +74,20 @@
+ 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+ 	return out
+ }
++
++// MemoryStore keeps orders in memory only (STORE=memory, the default).
++type MemoryStore struct{ memIndex }
++
++// NewMemoryStore returns an empty in-memory repository.
++func NewMemoryStore() *MemoryStore { return &MemoryStore{newMemIndex()} }
++
++// NewStore is kept for existing callers; it returns a MemoryStore.
++func NewStore() *MemoryStore { return NewMemoryStore() }
++
++// Put inserts or replaces an order.
++func (s *MemoryStore) Put(o Order) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.orders[o.ID] = o.clone()
++	return nil
++}

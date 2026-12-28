@@ -1,0 +1,206 @@
+--- a/internal/inventory/filestore_test.go
++++ /dev/null
+@@ -1,37 +0,0 @@
+-package inventory
+-
+-import "testing"
+-
+-func TestFileStoreRestart(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir, seed())
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r1, _, err := s.Reserve("o1", []Line{{"A", 2}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	r2, _, _ := s.Reserve("o2", []Line{{"B", 1}})
+-	if _, err := s.Commit(r2.ID); err != nil {
+-		t.Fatal(err)
+-	}
+-	// reopen: the seed is ignored once state exists
+-	s2, err := OpenFileStore(dir, []Item{{SKU: "A", OnHand: 999}})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	a, _ := s2.Item("A")
+-	b, _ := s2.Item("B")
+-	if a.OnHand != 5 || a.Reserved != 2 || b.OnHand != 1 || b.Reserved != 0 {
+-		t.Fatalf("state after reopen: %+v %+v", a, b)
+-	}
+-	again, created, _ := s2.Reserve("o1", []Line{{"A", 1}})
+-	if created || again.ID != r1.ID {
+-		t.Fatalf("reserve must stay idempotent across restarts: %+v", again)
+-	}
+-	r3, _, _ := s2.Reserve("o3", []Line{{"A", 1}})
+-	if r3.ID == r1.ID || r3.ID == r2.ID {
+-		t.Fatalf("reservation id reused: %s", r3.ID)
+-	}
+-}
+--- a/internal/order/filestore_test.go
++++ /dev/null
+@@ -1,50 +0,0 @@
+-package order
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"testing"
+-	"time"
+-)
+-
+-func TestFileStoreRoundTripAndSeq(t *testing.T) {
+-	dir := t.TempDir()
+-	s, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+-	for i := 0; i < 3; i++ {
+-		o := Order{ID: s.NextID(), CustomerID: "c", Lines: []OrderLine{{"A", 2, 199}}, TotalCents: 398,
+-			State: StateNew, HoldID: "hold-000001", CreatedAt: now, UpdatedAt: now, Events: []Event{{"created", now}}}
+-		if err := s.Put(o); err != nil {
+-			t.Fatal(err)
+-		}
+-	}
+-	os.WriteFile(filepath.Join(dir, "orders.json.123.tmp"), []byte("{"), 0o644)
+-	s2, err := OpenFileStore(dir)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if got := len(s2.List("")); got != 3 {
+-		t.Fatalf("want 3 orders, got %d", got)
+-	}
+-	o, _ := s2.Get("SM-000002")
+-	if o.TotalCents != 398 || !o.CreatedAt.Equal(now) || len(o.Events) != 1 {
+-		t.Fatalf("round trip: %+v", o)
+-	}
+-	if id := s2.NextID(); id != "SM-000004" {
+-		t.Fatalf("next id after reopen = %s", id)
+-	}
+-	if m, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(m) != 0 {
+-		t.Fatalf("stale tmp files left: %v", m)
+-	}
+-}
+-
+-func TestFileStoreCorruptFileIsAnError(t *testing.T) {
+-	dir := t.TempDir()
+-	os.WriteFile(filepath.Join(dir, "orders.json"), []byte(`{"orders":[`), 0o644)
+-	if _, err := OpenFileStore(dir); err == nil {
+-		t.Fatal("want an error for a corrupt state file")
+-	}
+-}
+--- a/internal/order/http_v1.go
++++ b/internal/order/http_v1.go
+@@ -34,20 +34,15 @@
+ // v1TimeLayout is the legacy timestamp format (always UTC, no zone suffix).
+ const v1TimeLayout = "2006-01-02 15:04:05"
+ 
+-func toV1(o Order) v1Order {
++func toV1(o Order) map[string]any {
+ 	items := make([]v1Item, 0, len(o.Lines))
+ 	for _, l := range o.Lines {
+ 		items = append(items, v1Item{SKU: l.SKU, Quantity: l.Qty, UnitPrice: float64(l.UnitPriceCents) / 100})
+ 	}
+-	return v1Order{
+-		OrderNo: o.ID,
+-		Buyer:   o.CustomerID,
+-		Items:   items,
+-		Amount:  float64(o.TotalCents) / 100,
+-		State:   o.State,
+-		HoldID:  o.HoldID,
+-		Created: o.CreatedAt.UTC().Format(v1TimeLayout),
+-		Updated: o.UpdatedAt.UTC().Format(v1TimeLayout),
++	return map[string]any{
++		"order_no": o.ID, "buyer": o.CustomerID, "items": items,
++		"amount": float64(o.TotalCents) / 100, "state": o.State, "hold_id": o.HoldID,
++		"created": o.CreatedAt.UTC().Format(v1TimeLayout), "updated": o.UpdatedAt.UTC().Format(v1TimeLayout),
+ 	}
+ }
+ 
+@@ -78,7 +73,7 @@
+ 	})
+ 	mux.HandleFunc("GET /api/v1/orders", func(w http.ResponseWriter, r *http.Request) {
+ 		orders := s.List(r.URL.Query().Get("buyer"))
+-		out := make([]v1Order, 0, len(orders))
++		out := make([]map[string]any, 0, len(orders))
+ 		for _, o := range orders {
+ 			out = append(out, toV1(o))
+ 		}
+--- a/internal/order/http_v2.go
++++ b/internal/order/http_v2.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"encoding/base64"
++	"encoding/hex"
+ 	"errors"
+ 	"net/http"
+ 	"strconv"
+@@ -47,7 +48,9 @@
+ 	StateShipped: "shipped",
+ }
+ 
+-func ts(t time.Time) string { return t.UTC().Format(time.RFC3339) }
++func ts(t time.Time) string {
++	return t.In(time.UTC).Truncate(time.Second).Format("2006-01-02T15:04:05Z")
++}
+ 
+ func toV2(o Order) v2Order {
+ 	lines := make([]v2Line, 0, len(o.Lines))
+@@ -73,10 +76,14 @@
+ 
+ const cursorPrefix = "after:"
+ 
++var _ = encodeCursor
++
+ func encodeCursor(lastID string) string {
+ 	return base64.RawURLEncoding.EncodeToString([]byte(cursorPrefix + lastID))
+ }
+ 
++var _ = decodeCursor
++
+ func decodeCursor(c string) (string, bool) {
+ 	b, err := base64.RawURLEncoding.DecodeString(c)
+ 	if err != nil || !strings.HasPrefix(string(b), cursorPrefix) {
+@@ -121,27 +128,24 @@
+ 			}
+ 			limit = n
+ 		}
+-		after := ""
++		offset := 0
+ 		if c := q.Get("cursor"); c != "" {
+-			id, ok := decodeCursor(c)
+-			if !ok {
+-				httpx.WriteError(w, http.StatusBadRequest, "INVALID_CURSOR", "cursor is not valid")
++			raw, err := hex.DecodeString(c)
++			n, err2 := strconv.Atoi(string(raw))
++			if err != nil || err2 != nil || n < 0 {
++				httpx.WriteError(w, http.StatusBadRequest, "INVALID_CURSOR", "bad cursor")
+ 				return
+ 			}
+-			after = id
++			offset = n
+ 		}
+ 		all := s.List(q.Get("customer_id"))
+-		page := make([]v2Order, 0, limit)
++		page := []v2Order{}
+ 		var next any
+-		for _, o := range all {
+-			if o.ID <= after {
+-				continue
+-			}
+-			if len(page) == limit {
+-				next = encodeCursor(page[len(page)-1].ID)
+-				break
+-			}
+-			page = append(page, toV2(o))
++		for i := offset; i < len(all) && len(page) < limit; i++ {
++			page = append(page, toV2(all[i]))
++		}
++		if offset+len(page) < len(all) {
++			next = hex.EncodeToString([]byte(strconv.Itoa(offset + len(page))))
+ 		}
+ 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"orders": page, "next_cursor": next})
+ 	})
